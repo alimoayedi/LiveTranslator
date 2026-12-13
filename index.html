@@ -34,7 +34,9 @@
             font-size: 13px;
             margin-bottom: 10px;
             font-weight: bold;
+            word-break: break-word;
         }
+        .status.error { color: #c82333; }
         .controls-grid {
             display: flex;
             flex-direction: column;
@@ -79,7 +81,7 @@
         .output-wrapper {
             position: relative;
             flex: 1;
-            min-height: 0; /* Allows flex child to scroll properly */
+            min-height: 0;
             display: flex;
             flex-direction: column;
         }
@@ -130,12 +132,11 @@
     <div class="controls-grid">
         <input type="password" id="apiKey" placeholder="Gemini API Key (starts with AIza...)" dir="ltr">
         <div class="row">
-            <input type="text" id="topicHint" placeholder="موضوع جلسه (اختیاری، مثلاً: هوش مصنوعی، پزشکی...)">
-            <select id="pauseDuration" title="مکث قبل از ترجمه">
-                <option value="800">سریع (مکث ۰.۸ ثانیه)</option>
-                <option value="1400" selected>متعادل و روان (مکث ۱.۴ ثانیه)</option>
-                <option value="2200">دقیق‌ترین جمله (مکث ۲.۲ ثانیه)</option>
+            <select id="modelSelect" title="مدل ترجمه">
+                <option value="models/gemini-4-live-translate" selected>Gemini 4 Live Translate (پیشنهادی - روان‌تر)</option>
+                <option value="models/gemini-3.8-live">Gemini 3.8 Live (جایگزین)</option>
             </select>
+            <input type="text" id="topicHint" placeholder="موضوع جلسه (اختیاری، مثلاً: هوش مصنوعی)">
         </div>
     </div>
 
@@ -162,8 +163,12 @@
     let isServerReady = false;
     let sessionHandle = null;
     let reconnectTimer = null;
+    let consecutiveFailures = 0;
     let currentTurnEl = null;
     let autoScroll = true;
+
+    const MAX_FAILURES = 3;
+    const TARGET_SAMPLE_RATE = 16000;
 
     const startBtn = document.getElementById('startBtn');
     const stopBtn = document.getElementById('stopBtn');
@@ -171,8 +176,14 @@
     const outputDiv = document.getElementById('output');
     const statusDiv = document.getElementById('status');
     const jumpBtn = document.getElementById('jumpBtn');
+    const modelSelect = document.getElementById('modelSelect');
 
-    // Smart auto-scroll detection: pause if user scrolls up to read
+    function setStatus(text, isError = false) {
+        statusDiv.innerText = text;
+        statusDiv.classList.toggle('error', isError);
+    }
+
+    // Pause auto-scroll if user scrolls up to read
     outputDiv.addEventListener('scroll', () => {
         const distanceFromBottom = outputDiv.scrollHeight - outputDiv.scrollTop - outputDiv.clientHeight;
         autoScroll = distanceFromBottom < 60;
@@ -201,9 +212,7 @@
             if ('wakeLock' in navigator) {
                 wakeLock = await navigator.wakeLock.request('screen');
             }
-        } catch (err) {
-            console.warn("Wake Lock not available:", err);
-        }
+        } catch (_) {}
     }
 
     function releaseWakeLock() {
@@ -219,75 +228,95 @@
 
         isRunning = true;
         sessionHandle = null;
+        consecutiveFailures = 0;
         startBtn.style.display = "none";
         stopBtn.style.display = "block";
-        statusDiv.innerText = "در حال اتصال به Gemini...";
+        setStatus("در حال اتصال به Gemini...");
 
         await requestWakeLock();
         connectWebSocket();
     };
 
     stopBtn.onclick = () => {
-        stopEverything();
+        stopEverything("متوقف شد.");
     };
 
-    function buildSystemInstruction() {
+    function buildSetupMessage() {
+        const model = modelSelect.value;
         const topic = document.getElementById('topicHint').value.trim();
-        let prompt =
-            "You are a professional simultaneous conference interpreter translating live spoken English into natural, fluent Persian (Farsi). " +
-            "Rules:\n" +
-            "1. Do NOT translate word-for-word. Wait for a complete clause or thought and restructure it into natural Persian grammar (Subject-Object-Verb).\n" +
-            "2. Ignore spoken fillers (um, uh, like, you know), stutters, and false starts; translate only the speaker's intended meaning.\n" +
-            "3. Maintain consistent terminology and pronoun references across the entire conversation.\n" +
-            "4. Output ONLY the Persian translation text. Never add notes, explanations, or English text unless it is a technical proper noun with no common Persian equivalent.";
+        const isTranslateModel = model.includes('live-translate');
 
-        if (topic) {
-            prompt += `\n5. Context / Topic of this talk: ${topic}. Use accurate Persian terminology for this field.`;
+        if (isTranslateModel) {
+            let instruction =
+                "Translate spoken English into natural, fluent Persian (Farsi) with proper Persian sentence structure.";
+            if (topic) {
+                instruction += ` Context / topic: ${topic}. Use accurate Persian terminology for this domain.`;
+            }
+
+            return {
+                setup: {
+                    model: model,
+                    systemInstruction: {
+                        parts: [{ text: instruction }]
+                    },
+                    outputAudioTranscription: {},
+                    generationConfig: {
+                        responseModalities: ["AUDIO"],
+                        translationConfig: {
+                            targetLanguageCode: "fa",
+                            echoTargetLanguage: false
+                        }
+                    }
+                }
+            };
         }
-        return prompt;
+
+        // Fallback setup for gemini-3.8-live (AUDIO modality + silent output transcription)
+        let instruction =
+            "You are a simultaneous interpreter translating spoken English into natural, fluent Persian (Farsi). " +
+            "Restructure sentences into natural Persian grammar (Subject-Object-Verb), ignore fillers like um/uh, " +
+            "and speak ONLY the Persian translation.";
+        if (topic) {
+            instruction += ` Topic: ${topic}.`;
+        }
+
+        const setup = {
+            model: model,
+            systemInstruction: {
+                parts: [{ text: instruction }]
+            },
+            outputAudioTranscription: {},
+            generationConfig: {
+                responseModalities: ["AUDIO"]
+            },
+            contextWindowCompression: {
+                slidingWindow: {}
+            },
+            sessionResumption: sessionHandle ? { handle: sessionHandle } : {},
+            realtimeInputConfig: {
+                automaticActivityDetection: {
+                    disabled: false,
+                    endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
+                    silenceDurationMs: 1400
+                }
+            }
+        };
+
+        return { setup };
     }
 
     function connectWebSocket() {
         if (!isRunning) return;
 
         const apiKey = document.getElementById('apiKey').value.trim();
-        const silenceMs = parseInt(document.getElementById('pauseDuration').value, 10) || 1400;
         const wsUrl = `wss://generativelanguage.googleapis.com/ws/google.ai.generativelanguage.v1beta.GenerativeService.BidiGenerateContent?key=${apiKey}`;
 
         isServerReady = false;
         ws = new WebSocket(wsUrl);
 
         ws.onopen = () => {
-            statusDiv.innerText = sessionHandle ? "در حال بازیابی نشست..." : "در حال تنظیم نشست...";
-
-            const setupMessage = {
-                setup: {
-                    model: "models/gemini-3.8-live",
-                    generationConfig: {
-                        responseModalities: ["TEXT"]
-                    },
-                    systemInstruction: {
-                        parts: [{ text: buildSystemInstruction() }]
-                    },
-                    // Keeps long sessions alive indefinitely by trimming oldest context
-                    contextWindowCompression: {
-                        slidingWindow: {}
-                    },
-                    // Allows seamless reconnection across the ~10-minute WebSocket limit
-                    sessionResumption: sessionHandle ? { handle: sessionHandle } : {},
-                    // Waits for real pauses before cutting off a sentence
-                    realtimeInputConfig: {
-                        automaticActivityDetection: {
-                            disabled: false,
-                            endOfSpeechSensitivity: "END_SENSITIVITY_LOW",
-                            prefixPaddingMs: 300,
-                            silenceDurationMs: silenceMs
-                        }
-                    }
-                }
-            };
-
-            ws.send(JSON.stringify(setupMessage));
+            setStatus("در حال تنظیم نشست...");
+            ws.send(JSON.stringify(buildSetupMessage()));
         };
 
         ws.onmessage = async (e) => {
@@ -299,45 +328,51 @@
 
                 const res = JSON.parse(responseText);
 
-                // 1. Server ready -> start mic (if not already running)
                 if (res.setupComplete) {
                     isServerReady = true;
-                    statusDiv.innerText = "متصل شد — در حال گوش دادن و ترجمه...";
+                    consecutiveFailures = 0;
+                    setStatus("متصل شد — در حال گوش دادن و ترجمه...");
                     if (!audioContext) {
                         startAudioCapture();
                     }
                 }
 
-                // 2. Save session resumption handle for seamless reconnects
                 if (res.sessionResumptionUpdate && res.sessionResumptionUpdate.newHandle) {
                     sessionHandle = res.sessionResumptionUpdate.newHandle;
                 }
 
-                // 3. Proactive reconnect before the server disconnects (~10 min limit)
+                // Seamlessly open a fresh session before the server hard-disconnects
                 if (res.goAway) {
-                    console.log("Server sent goAway, reconnecting seamlessly...", res.goAway);
-                    statusDiv.innerText = "در حال تمدید خودکار اتصال...";
-                    scheduleReconnect(100);
+                    console.log("Server sent goAway, renewing session...", res.goAway);
+                    setStatus("در حال تمدید خودکار اتصال...");
+                    scheduleReconnect(200);
                     return;
                 }
 
-                // 4. Append incoming translation cleanly without rebuilding innerHTML
-                if (res.serverContent && res.serverContent.modelTurn && res.serverContent.modelTurn.parts) {
-                    res.serverContent.modelTurn.parts.forEach(part => {
-                        if (part.text) {
-                            if (!currentTurnEl) {
-                                currentTurnEl = document.createElement('p');
-                                outputDiv.appendChild(currentTurnEl);
-                            }
-                            currentTurnEl.textContent += part.text;
-                            scrollToBottom();
-                        }
-                    });
-                }
+                // Read translated text from outputTranscription (silently ignores audio bytes)
+                if (res.serverContent) {
+                    let chunkText = "";
 
-                // 5. Start a clean new paragraph after each completed thought
-                if (res.serverContent && res.serverContent.turnComplete) {
-                    currentTurnEl = null;
+                    if (res.serverContent.outputTranscription && res.serverContent.outputTranscription.text) {
+                        chunkText = res.serverContent.outputTranscription.text;
+                    } else if (res.serverContent.modelTurn && res.serverContent.modelTurn.parts) {
+                        res.serverContent.modelTurn.parts.forEach(part => {
+                            if (part.text) chunkText += part.text;
+                        });
+                    }
+
+                    if (chunkText) {
+                        if (!currentTurnEl) {
+                            currentTurnEl = document.createElement('p');
+                            outputDiv.appendChild(currentTurnEl);
+                        }
+                        currentTurnEl.textContent += chunkText;
+                        scrollToBottom();
+                    }
+
+                    if (res.serverContent.turnComplete) {
+                        currentTurnEl = null;
+                    }
                 }
 
             } catch (err) {
@@ -353,14 +388,27 @@
             console.log(`WebSocket closed (code: ${ev.code}, reason: ${ev.reason})`);
             if (!isRunning) return;
 
-            // If it failed before setup completed, discard the old handle and start clean
-            if (!isServerReady) {
-                sessionHandle = null;
-            }
+            const wasReady = isServerReady;
             isServerReady = false;
             currentTurnEl = null;
-            statusDiv.innerText = "اتصال قطع شد — در حال اتصال مجدد خودکار...";
-            scheduleReconnect(1200);
+
+            // Do NOT loop forever on fatal setup/auth errors (1007 = invalid config, 1008 = policy/auth)
+            if (!wasReady && (ev.code === 1007 || ev.code === 1008)) {
+                stopEverything(`خطای اتصال (کد ${ev.code}): ${ev.reason || "تنظیمات یا کلید API نامعتبر است"}`, true);
+                return;
+            }
+
+            if (!wasReady) {
+                sessionHandle = null;
+                consecutiveFailures++;
+                if (consecutiveFailures >= MAX_FAILURES) {
+                    stopEverything(`اتصال برقرار نشد (کد ${ev.code}): ${ev.reason || "اینترنت یا کلید API را بررسی کنید"}`, true);
+                    return;
+                }
+            }
+
+            setStatus(`اتصال قطع شد (کد ${ev.code}) — در حال اتصال مجدد...`, true);
+            scheduleReconnect(1500);
         };
     }
 
@@ -380,9 +428,22 @@
         }, delayMs);
     }
 
+    // Downsample to 16 kHz if the device ignores the requested AudioContext sampleRate
+    function downsampleTo16k(float32Buffer, inputSampleRate) {
+        if (inputSampleRate === TARGET_SAMPLE_RATE) return float32Buffer;
+        const ratio = inputSampleRate / TARGET_SAMPLE_RATE;
+        const newLength = Math.round(float32Buffer.length / ratio);
+        const result = new Float32Array(newLength);
+        for (let i = 0; i < newLength; i++) {
+            const idx = Math.min(Math.floor(i * ratio), float32Buffer.length - 1);
+            result[i] = float32Buffer[idx];
+        }
+        return result;
+    }
+
     async function startAudioCapture() {
         try {
-            audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: 16000 });
+            audioContext = new (window.AudioContext || window.webkitAudioContext)({ sampleRate: TARGET_SAMPLE_RATE });
             globalStream = await navigator.mediaDevices.getUserMedia({
                 audio: {
                     echoCancellation: true,
@@ -396,44 +457,45 @@
             }
 
             const source = audioContext.createMediaStreamSource(globalStream);
-            processor = audioContext.createScriptProcessor(4096, 1, 1);
+            // 2048 samples at 16 kHz = ~128 ms chunks (close to recommended 100 ms)
+            processor = audioContext.createScriptProcessor(2048, 1, 1);
             source.connect(processor);
             processor.connect(audioContext.destination);
 
             processor.onaudioprocess = (e) => {
                 if (!ws || ws.readyState !== WebSocket.OPEN || !isServerReady) return;
 
-                const inputData = e.inputBuffer.getChannelData(0);
+                const rawData = e.inputBuffer.getChannelData(0);
+                const inputData = downsampleTo16k(rawData, audioContext.sampleRate);
                 const pcm16 = new Int16Array(inputData.length);
 
                 for (let i = 0; i < inputData.length; i++) {
-                    let s = Math.max(-1, Math.min(1, inputData[i]));
+                    const s = Math.max(-1, Math.min(1, inputData[i]));
                     pcm16[i] = s < 0 ? s * 0x8000 : s * 0x7FFF;
                 }
 
-                const buffer = new Uint8Array(pcm16.buffer);
+                const bytes = new Uint8Array(pcm16.buffer);
                 let binary = '';
-                for (let i = 0; i < buffer.byteLength; i++) {
-                    binary += String.fromCharCode(buffer[i]);
+                for (let i = 0; i < bytes.byteLength; i++) {
+                    binary += String.fromCharCode(bytes[i]);
                 }
 
                 ws.send(JSON.stringify({
                     realtimeInput: {
-                        mediaChunks: [{
+                        audio: {
                             mimeType: "audio/pcm;rate=16000",
                             data: btoa(binary)
-                        }]
+                        }
                     }
                 }));
             };
         } catch (err) {
             console.error("Microphone error:", err);
-            statusDiv.innerText = "دسترسی به میکروفون رد شد.";
-            stopEverything();
+            stopEverything("دسترسی به میکروفون رد شد.", true);
         }
     }
 
-    function stopEverything() {
+    function stopEverything(statusText = "متوقف شد.", isError = false) {
         isRunning = false;
         isServerReady = false;
         sessionHandle = null;
@@ -466,7 +528,7 @@
         releaseWakeLock();
         startBtn.style.display = "block";
         stopBtn.style.display = "none";
-        statusDiv.innerText = "متوقف شد.";
+        setStatus(statusText, isError);
     }
 </script>
 </body>
